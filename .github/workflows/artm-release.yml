@@ -1,0 +1,123 @@
+# Publie une build patchée du provider dans un mirror OCI OpenTofu (oci_mirror).
+# Déclenché par un tag vX.Y.Z+artm.N posé sur une branche artm/vX.Y (voir PATCHES.md).
+name: artm-release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: artm-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: contains(github.ref_name, '+artm.')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      OCI_REPOSITORY: ghcr.io/artm-mobilite/opentofu-providers/hashicorp/azuread
+      PLATFORMS: linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Valider le tag
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+artm\.[0-9]+$ ]]; then
+            echo "::error::Tag attendu : vX.Y.Z+artm.N (reçu ${GITHUB_REF_NAME})"
+            exit 1
+          fi
+          base="v${version%%+*}"
+          if ! git fetch --quiet https://github.com/hashicorp/terraform-provider-azuread.git "refs/tags/${base}:refs/tags/${base}"; then
+            echo "::error::Tag amont ${base} introuvable chez hashicorp/terraform-provider-azuread"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${base}" HEAD; then
+            echo "::error::${GITHUB_REF_NAME} doit être posé sur une branche dérivée du tag amont ${base}"
+            exit 1
+          fi
+          {
+            echo "VERSION=${version}"
+            echo "OCI_TAG=${version/+/_}"
+          } >> "${GITHUB_ENV}"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Tests unitaires
+        run: |
+          go vet ./internal/services/identitygovernance/...
+          go test ./...
+
+      - name: Compiler et empaqueter
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for platform in ${PLATFORMS}; do
+            os="${platform%_*}"
+            arch="${platform#*_}"
+            bin="terraform-provider-azuread_v${VERSION}"
+            [[ "${os}" == "windows" ]] && bin="${bin}.exe"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath \
+              -ldflags "-s -w -X github.com/hashicorp/terraform-provider-azuread/version.ProviderVersion=${VERSION}" \
+              -o "build/${platform}/${bin}" .
+            (cd "build/${platform}" && zip -q "../../dist/terraform-provider-azuread_${VERSION}_${platform}.zip" "${bin}")
+          done
+          (cd dist && sha256sum ./*.zip > "terraform-provider-azuread_${VERSION}_SHA256SUMS")
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.zip
+
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+
+      - name: Publier dans le mirror OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "${GITHUB_TOKEN}" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          # Une version publiée est immuable : on ne réécrit jamais un tag existant.
+          if oras manifest fetch "${OCI_REPOSITORY}:${OCI_TAG}" > /dev/null 2>&1; then
+            echo "::error::${OCI_REPOSITORY}:${OCI_TAG} existe déjà ; incrémenter +artm.N"
+            exit 1
+          fi
+          cd dist
+          for platform in ${PLATFORMS}; do
+            oras push \
+              --artifact-type application/vnd.opentofu.provider-target \
+              --artifact-platform "${platform/_//}" \
+              --oci-layout "../oci-layout:${platform}" \
+              "terraform-provider-azuread_${VERSION}_${platform}.zip:archive/zip"
+          done
+          # shellcheck disable=SC2086
+          oras manifest index create \
+            --artifact-type application/vnd.opentofu.provider \
+            --oci-layout "../oci-layout:${OCI_TAG}" \
+            ${PLATFORMS}
+          oras cp --from-oci-layout "../oci-layout:${OCI_TAG}" "${OCI_REPOSITORY}:${OCI_TAG}"
+
+      - name: Créer la release GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Build ARTM de hashicorp/terraform-provider-azuread ${VERSION%%+*} avec les patchs listés dans PATCHES.md. Mirror OCI : ${OCI_REPOSITORY}:${OCI_TAG}"
